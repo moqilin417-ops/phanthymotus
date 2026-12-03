@@ -107,3 +107,49 @@ def test_segment_is_stable_for_one_source_gauge():
     assert segment_for('geoflow_odom') != segment_for('other_odom')
     assert segment_for('camera/optical') == 'geoflow_camera_optical'
     assert segment_for('') == 'geoflow_odom'
+
+
+def leg_sample(**changes):
+    """Bumi's own leg odometry: motus.odom/1 without a quality block."""
+    value = dict(schema='motus.odom/1', stamp_ms=1796240044949, frame='body',
+                 units=dict(linear='m/s', angular='rad/s', length='m'),
+                 twist=[0.]*6,
+                 pose=dict(position=[.08, .32, .03], quaternion=[0., 0., -.59, .80],
+                           frame_id='ubuntu_leg_odom_8ab9', child_frame_id='base_link',
+                           covariance=[0.]*36),
+                 vendor=dict(source='bumi_leg_kinematics', status='tracking', reason=None,
+                             segment_id='8ab9b6ce7cc647e28657b2851f8c1d3a'))
+    value.update(changes)
+    return value
+
+
+def test_passthrough_completes_a_sample_that_omits_the_quality_block():
+    value = passthrough(json.dumps(leg_sample()))
+    quality = value['vendor']['motus_slam']
+    assert quality['status'] == 'tracking'
+    assert quality['stamp_ns'] == 1796240044949*1_000_000
+    assert quality['stamp_source'] == 'source_capture'
+    assert quality['segment_id'] == '8ab9b6ce7cc647e28657b2851f8c1d3a'
+    assert quality['clock_id'] == quality['segment_id']
+
+
+def test_passthrough_says_whose_measurement_it_is_without_touching_it():
+    value = passthrough(json.dumps(leg_sample()))
+    assert value['vendor']['source'] == 'bumi_leg_kinematics'   # an existing claim stays
+    assert value['pose']['position'] == [.08, .32, .03]
+
+
+@pytest.mark.parametrize('vendor', [
+    dict(status='lost', segment_id='s'),
+    dict(status='idle', segment_id='s'),
+])
+def test_passthrough_refuses_a_source_that_is_not_tracking(vendor):
+    assert passthrough(json.dumps(leg_sample(vendor=vendor))) is None
+
+
+def test_passthrough_needs_a_timestamp_it_can_trust():
+    value = leg_sample()
+    del value['stamp_ms']
+    assert passthrough(json.dumps(value)) is None
+    value['stamp_ms'] = '1796240044949'
+    assert passthrough(json.dumps(value)) is None

@@ -133,9 +133,33 @@ def passthrough(text):
     except (ValueError, TypeError):
         return None
     vendor = value.get('vendor')
-    if isinstance(vendor, dict):
-        quality = vendor.get('motus_slam')
-        if isinstance(quality, dict) and quality.get('status') == 'tracking':
-            # Say whose measurement this is, without touching the numbers.
-            vendor.setdefault('source', 'geoflow_slam')
+    if not isinstance(vendor, dict):
+        vendor = value['vendor'] = {}
+    # Say whose measurement this is, without touching the numbers.
+    vendor.setdefault('source', 'geoflow_slam')
+    quality = vendor.get('motus_slam')
+    if not isinstance(quality, dict):
+        quality = vendor['motus_slam'] = {}
+    if type(quality.get('stamp_ns')) is not int:
+        # A producer can speak motus.odom/1 and still omit the quality block —
+        # Bumi's own leg odometry does. The canvas consumer needs a timestamp,
+        # so take the one the sample already carries; never invent one when
+        # there is none.
+        stamp_ms = value['pose'].get('stamp_ms', value.get('stamp_ms'))
+        if type(stamp_ms) is not int:
+            return None
+        quality['stamp_ns'] = stamp_ms*1_000_000
+    status = quality.get('status')
+    if not isinstance(status, str):
+        status = vendor.get('status') if isinstance(vendor.get('status'), str) else 'tracking'
+        quality['status'] = status
+    if status != 'tracking':
+        return None  # a non-tracking sample has no pose to forward
+    if not isinstance(quality.get('segment_id'), str) or not quality['segment_id']:
+        quality['segment_id'] = (vendor.get('segment_id')
+                                 or segment_for(value['pose'].get('frame_id', '')))
+    if not isinstance(quality.get('clock_id'), str) or not quality['clock_id']:
+        quality['clock_id'] = quality['segment_id']
+    if quality.get('stamp_source') not in ('source_capture', 'receipt_estimated'):
+        quality['stamp_source'] = 'source_capture'
     return value
