@@ -267,6 +267,17 @@ class PerceptionBundle:
             self._plugins.append(RgbdOdometryPlugin(plugins_cfg["rgbd_odometry"], executor, input_registry=self._spatial_inputs))
             log.info("RgbdOdometryPlugin loaded")
 
+        # The estimator lives in its own container; this card only restates the
+        # pose it publishes. Guarded like the pointcloud card so a machine that
+        # never deploys GeoFlow simply does not show it.
+        if plugins_cfg.get("geoflow_slam", {}).get("enabled", False):
+            try:
+                from plugins.geoflow_slam import GeoFlowSlamPlugin
+                self._plugins.append(GeoFlowSlamPlugin(plugins_cfg["geoflow_slam"], executor))
+                log.info("GeoFlowSlamPlugin loaded")
+            except Exception:
+                log.error("GeoFlowSlamPlugin failed to load; continuing without it", exc_info=True)
+
         slam_cfg = plugins_cfg.get("pointcloud_slam") or {}
         if slam_cfg.get("enabled", False):
             try:

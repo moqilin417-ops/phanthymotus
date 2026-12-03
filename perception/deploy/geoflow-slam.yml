@@ -1,0 +1,42 @@
+# GeoFlow-SLAM as its own container.
+#
+# The card in perception only restates what this container publishes, so the
+# perception image stays stock and the two upgrade independently. This
+# container deliberately does not touch /dev: it subscribes to the driver's
+# image topics, so it cannot contend with the vendor app for the camera.
+#
+# Replace both placeholders before use:
+#   __IMAGE__     the GeoFlow image built for this JetPack (e.g.
+#                 local/geoflow-slam:jp61-<rev>)
+#   __PARAMS__    its parameter file, mounted from the host
+#
+# The pose topic must match the card's `pose_topic`. Change both together.
+services:
+  geoflow_slam:
+    image: __IMAGE__
+    container_name: embodied-geoflow-slam
+    # Same reason as perception/deploy/service.yml: under the default runc
+    # runtime the L4T placeholders stay and CUDA is unavailable.
+    runtime: nvidia
+    # Host networking is how every other container on this robot finds the
+    # driver; a bridge network would silently receive nothing.
+    network_mode: host
+    ipc: host
+    volumes:
+      # Same DDS profile as perception. The compressed image topics are large
+      # and fragmented; without the explicit receive buffer this container
+      # drops them under load.
+      - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+      - __PARAMS__:/opt/geoflow/params.yaml:ro
+    environment:
+      - ROS_DOMAIN_ID=42
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+    command: ["--ros-args", "--params-file", "/opt/geoflow/params.yaml"]
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Same rule as perception: a robot that reboots must come back by itself.
+    restart: always

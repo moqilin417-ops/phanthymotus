@@ -279,6 +279,16 @@ plugins:
   rgbd_odometry:
     enabled: true
 
+  # Bridge to a GeoFlow-SLAM container deployed separately. Nothing native is
+  # built into this image: the card subscribes to that container's pose topic
+  # and republishes it on the canvas. Absent the container the card still
+  # starts and reports `waiting`.
+  geoflow_slam:
+    enabled: true
+    pose_topic: /geoflow_slam/odometry
+    pose_reference: camera_optical
+    text_fallback: true
+
   pointcloud_slam:
     enabled: true
     # Empty preserves the pinned backend defaults. Allowed: RGBD/LinearUpdate

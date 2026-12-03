@@ -132,6 +132,11 @@ class InertialFilter:
         self.ba = force + self.R.T@self.g
         self.stamp = stamp
         self.rejection = None
+        # Scale on the accelerometer process-noise block. A legged target only
+        # raises it inside a measured touchdown window, so a step's impact is
+        # absorbed by one visual correction instead of integrated as motion.
+        self.acceleration_noise_scale = 1.
+        self.acceleration_bias_correction = True
         self.P = np.diag([.005**2]*3 + [.03**2]*3 + [.02**2]*3 + [.01**2]*3 + [.1**2]*3)
 
     def propagate(self, dt, gyro, force):
@@ -150,8 +155,11 @@ class InertialFilter:
         noise = np.zeros((15, 12))
         noise[3:6, :3], noise[6:9, 3:6] = mid, -np.eye(3)
         noise[9:12, 6:9], noise[12:15, 9:12] = np.eye(3), np.eye(3)
-        # Conservative engineering priors until device noise is measured.
-        q = noise@np.diag([.15**2]*3 + [.01**2]*3 + [.001**2]*3 + [.02**2]*3)@noise.T
+        # Conservative engineering priors until device noise is measured. The
+        # accelerometer term is scaled only by a measured touchdown window, so
+        # an ordinary stream keeps the original covariance exactly.
+        acceleration = self.acceleration_noise_scale**2
+        q = noise@np.diag([.15**2*acceleration]*3 + [.01**2]*3 + [.001**2]*3 + [.02**2]*3)@noise.T
         # Midpoint discretization includes position/velocity noise correlation.
         half = np.eye(15)+f*dt/2.
         self.P = transition@self.P@transition.T + half@q@half.T*dt
@@ -212,6 +220,20 @@ class InertialFilter:
         h[:, 3:6] = np.eye(3)
         self._update(h, -self.v, np.eye(3)*.015**2)
 
+    def vertical_zero_velocity(self, variance):
+        """Zero the world-vertical velocity only.
+
+        A planted foot stops the body's vertical motion while its horizontal
+        motion continues. Zeroing all three axes would brake a walking robot;
+        leaving the axis alone lets every step's bounce integrate freely.
+        """
+        if not (np.isfinite(variance) and variance > 0.):
+            return False
+        h = np.zeros((1, 15))
+        h[0, 5] = 1.
+        self._update(h, -self.v[2:3], np.array([[variance]]))
+        return True
+
     def _update(self, h, residual, covariance, *, correlated=False):
         # Covariance intersection for depth corrections sharing a reference:
         # do not repeatedly average down a common reference/calibration error.
@@ -223,6 +245,14 @@ class InertialFilter:
         # independent columns with vector RHSs; retain the same equations and
         # leave other plugins' process-wide BLAS thread settings untouched.
         gain = np.array([np.linalg.solve(innovation, column) for column in (h@prior).T])
+        if not self.acceleration_bias_correction and gain.shape[0] == 15:
+            # A measured touchdown makes the accelerometer reading motion, not
+            # bias. Zeroing the rows that drive the accelerometer-bias state
+            # (not the measurement columns) is what actually leaves ba alone:
+            # the gain's ba block comes from the prior cross-covariance, so
+            # clearing columns of `h` would not stop the update.
+            gain = gain.copy()
+            gain[12:15] = 0.
         delta = gain@residual
         self.p += delta[:3]
         self.v += delta[3:6]
@@ -252,6 +282,15 @@ FRAME_SILENCE_NS = 500_000_000
 # Off-lock registration has its own bounded wait after visual resolution.
 # CaptureObservations holds subsequent filter updates within this deadline.
 GEOMETRY_DEADLINE_NS = 250_000_000
+# Accelerometer process-noise multiplier inside a measured touchdown window.
+# A step's impact is a real acceleration the model cannot predict; widening the
+# predicted velocity/position uncertainty lets the very next visual correction
+# absorb it instead of it being integrated and then corrected backwards.
+# Engineering prior, needs a real walk to validate.
+GAIT_IMPACT_NOISE_SCALE = 8.
+# A gravity/bias estimate needs enough planted samples to beat the original
+# whole-window average; below this the original estimate is kept unchanged.
+MIN_PLANTED_SAMPLES = 5
 
 
 class ShortTermFusion:
@@ -263,8 +302,14 @@ class ShortTermFusion:
     """
     def __init__(self, segment, frame, clock, K, depth_geometry=False, *, inertial_association=False):
         from .rgbd_geometry import DepthRegistration
+        from .rgbd_gait_gate import GaitGate
         self.segment, self.frame, self.clock = segment, frame, clock
         self.imu = ImuAttitude(frame, clock)
+        # A legged target's vertical bounce is only separable from motion when
+        # the step cycle is known. The gate reports windows; every admission
+        # decision below stays exactly as it was.
+        self.gait = GaitGate()
+        self.gait_updates = 0
         self.samples = deque(maxlen=1024)
         self.imu_coverage = deque(maxlen=self.samples.maxlen)
         self.warmup = deque(maxlen=30)
@@ -339,9 +384,58 @@ class ShortTermFusion:
                 self.imu_coverage.append((stamp, source))
                 self.samples.append((stamp, np.array(sample['angular_velocity']),
                                      np.array(sample['linear_acceleration'])))
+                self._observe_gait(sample)
         except (ValueError, TypeError, KeyError) as error:
             self.fault(error)
             raise ValueError(str(error)) from error
+
+    def _observe_gait(self, sample):
+        """Feed the gate in camera axes, using the attitude it already computed."""
+        rotation = None
+        if self.imu.quaternion is not None:
+            rotation = rotation_from_quaternion(self.imu.quaternion)
+        if rotation is None:
+            return
+        self.gait.observe_imu(sample['stamp_ns'], sample['angular_velocity'],
+                              sample['linear_acceleration'], rotation.T@[0., 0., 1.])
+
+    def _apply_gait(self, stamp):
+        """Scale what the filter trusts at this capture. Never changes a sample.
+
+        Both knobs are inert outside a measured window, so a stream that never
+        reaches the detector's warmup keeps the previous behaviour bit for bit.
+        """
+        if self.filter is None:
+            return None
+        window = self.gait.window(stamp)
+        if window.impact:
+            self.filter.acceleration_noise_scale = GAIT_IMPACT_NOISE_SCALE
+            self.filter.acceleration_bias_correction = False
+        else:
+            self.filter.acceleration_noise_scale = 1.
+            self.filter.acceleration_bias_correction = True
+        return window
+
+    def _gait_zero_velocity(self, stamp, window, diagnostic):
+        """A planted foot is still vertically, even mid-stride horizontally.
+
+        Skipped when whole-body stationarity already applied its own update:
+        standing still is fully constrained by that one, and repeating it here
+        would only add information twice.
+        """
+        if self.filter is None or not window.vertical_still or diagnostic.get('zero_velocity'):
+            return None
+        span = self.gait.covering_span(stamp)
+        if span is None:
+            return None
+        # The window's own spread measures how still this stance really was;
+        # a noisy stance earns a weaker update rather than a fixed one.
+        variance = max(.0025**2, (1.-window.confidence)*.015**2)
+        if not self.filter.vertical_zero_velocity(variance):
+            return None
+        self.gait_updates += 1
+        return dict(variance=variance, phase=window.phase,
+                    stance_from_ns=span[0], stance_to_ns=span[1])
 
     def _frame_silence_ns(self):
         # The watchdog and capture-order path use the same measured cadence.
@@ -435,9 +529,28 @@ class ShortTermFusion:
         if (np.max(np.linalg.norm(gyro, axis=1)) > .1 or np.max(np.std(accel, axis=0)) > .15 or
                 abs(np.linalg.norm(accel.mean(axis=0))-9.80665) > .3):
             return False
-        self.filter = InertialFilter(stamp, pose, velocity, accel.mean(axis=0), gyro.mean(axis=0), self.lever)
+        # Gravity direction and accelerometer bias both come from this average,
+        # so a step's impact inside the window writes a false tilt and a false
+        # bias at once. Prefer samples measured while a foot was planted; the
+        # checks above are unchanged and still see the same window.
+        planted = self._planted(entries)
+        self.filter = InertialFilter(stamp, pose, velocity,
+                                     (planted if planted is not None else accel).mean(axis=0),
+                                     gyro.mean(axis=0), self.lever)
         self.good = 1
         return True
+
+    def _planted(self, entries):
+        """The subset of `entries` inside a measured stance, or None.
+
+        Returning None keeps the original estimate exactly when the gate has no
+        stance to offer, so an incapable stream never changes behaviour.
+        """
+        spans = self.gait.stance_windows(entries[0][0], entries[-1][0])
+        if spans is None:
+            return None
+        inside = [s[2] for s in entries if any(a <= s[0] <= b for a, b in spans)]
+        return np.array(inside) if len(inside) >= MIN_PLANTED_SAMPLES else None
 
     def _propagate(self, stamp, estimate=None):
         estimate = self.filter if estimate is None else estimate
@@ -544,6 +657,9 @@ class ShortTermFusion:
                     self.last_visual_wall = now_ns
                     self.reference = (stamp, depth.copy(), deepcopy(visual_pose))
                 return self._finish(stamp, diagnostic)
+            window = self._apply_gait(stamp)
+            if window is not None:
+                diagnostic['gait'] = window.to_dict()
             self._propagate(stamp)
             self.revision += 1
             diagnostic['predicted_sigma_m'] = self.position_sigma()
@@ -560,6 +676,11 @@ class ShortTermFusion:
                 if self.reference is not None:
                     ref_stamp, _, ref_pose = self.reference
                     diagnostic['zero_velocity'] = self._stationary_update(stamp, visual_pose, ref_stamp, ref_pose)
+                if window is not None:
+                    # A planted foot bounds the vertical state far more often
+                    # than whole-body stationarity, which a walk never reaches.
+                    diagnostic['vertical_zero_velocity'] = self._gait_zero_velocity(
+                        stamp, window, diagnostic)
                 self.last_visual, self.last_visual_wall = stamp, now_ns
                 diagnostic['corrected_sigma_m'] = self.position_sigma()
                 self._accept_correction(stamp, visual_pose, depth)
@@ -809,6 +930,9 @@ class ShortTermFusion:
                      uncertainty_model='engineering_prior_unvalidated',
                      translation_integrated=True, mapping_allowed=self.state == 'tracking',
                      zero_velocity_updates=self.zero_velocity_updates,
+                     gait=dict(self.gait.info(self.last_frame),
+                               zero_velocity_updates=self.gait_updates,
+                               impact_noise_scale=GAIT_IMPACT_NOISE_SCALE),
                      imu=self.imu.info(now_ns),
                      last_frame=deepcopy(self.frames[-1]) if self.frames else None)
         if history:
