@@ -195,7 +195,14 @@ async function _fetchAndBuild() {
     for (const tool of (mcp.tools || [])) {
       if (tool.multiInstance) continue;  // handled via card instances below
       if (!canvasTools.has(`${mcp.id}:${tool.name}`)) continue;
-      for (const t of (tool.topic_out || [])) { if (t.topic) { topicSet.add(t.topic); _topicMcpMap[t.topic] = mcp.id; } }
+      for (const t of (tool.topic_out || [])) {
+        if (!t.topic) continue;
+        topicSet.add(t.topic); _topicMcpMap[t.topic] = mcp.id;
+        // A card's declared output exists before the topic is observed. Without
+        // this, a monitor opened before project start would render the mapping
+        // preview as generic activity and never switch to the mapping renderer.
+        if (!topicDetails[t.topic]) topicDetails[t.topic] = { topic: t.topic, format: t.format, status: 'offline' };
+      }
     }
   }
   // Second pass: add topic_in from static tools only if not already covered
@@ -215,10 +222,16 @@ async function _fetchAndBuild() {
   // Instance-specific topics from each canvas card (covers multiInstance tools like ASR/TTS)
   for (const card of canvasCards) {
     for (const t of (card.topicOut || [])) {
-      if (t.topic && !topicSet.has(t.topic)) { topicSet.add(t.topic); _topicMcpMap[t.topic] = card.mcpId; }
+      if (t.topic && !topicSet.has(t.topic)) {
+        topicSet.add(t.topic); _topicMcpMap[t.topic] = card.mcpId;
+        if (!topicDetails[t.topic]) topicDetails[t.topic] = { topic: t.topic, format: t.format, status: 'offline' };
+      }
     }
     for (const t of (card.topicIn || [])) {
-      if (t.topic && !topicSet.has(t.topic)) { topicSet.add(t.topic); _topicMcpMap[t.topic] = card.mcpId; }
+      if (t.topic && !topicSet.has(t.topic)) {
+        topicSet.add(t.topic); _topicMcpMap[t.topic] = card.mcpId;
+        if (!topicDetails[t.topic]) topicDetails[t.topic] = { topic: t.topic, format: t.format, status: 'offline' };
+      }
     }
   }
 

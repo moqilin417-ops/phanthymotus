@@ -30,6 +30,7 @@ class RgbdOdometryPlugin:
 
     def __init__(self, config, executor, *, input_registry=None):
         self._input_registry = input_registry
+        self._config = dict(config or {})
         self.executor = executor
         self.instances = {}
         self.lock = threading.RLock()
@@ -316,6 +317,12 @@ class RgbdOdometryPlugin:
                             raise ValueError('controller rotation topic must be distinct from RGB-D and IMU inputs')
                         settings['controller_rotation'] = deepcopy(profile)
                     calibration.update(settings, visual_frontend=_FRONTENDS[0])
+                    # Deployment switch, not part of the card's public config snapshot:
+                    # on a flat floor the fusion may take heading from the leg odometry
+                    # when the camera IMU supplies body gravity (rgbd_external_input).
+                    calibration['planar_floor'] = bool(self._config.get('planar_floor', False))
+                    logging.getLogger(__name__).info('RGB-D %s planar_floor=%s',
+                                                     instance, calibration['planar_floor'])
                     calibration['input_declarations'] = deepcopy(args.get('camera_info') or {})
                     image_topics = [calibration[k + '_topic'] for k in ('color', 'depth')]
                     from .camera_geometry import camera_parameter
@@ -344,7 +351,9 @@ class RgbdOdometryPlugin:
                             from .rgbd_external_input import ExternalOdometryInput
                             try:
                                 stream = ExternalOdometryInput(self._outputs(instance)[0]['topic'],
-                                    calibration, learning=args.get('external_motion_learning', True))
+                                    calibration, learning=args.get('external_motion_learning', True),
+                                    imu=getattr(current[0], 'imu', None),
+                                    planar_floor=calibration.get('planar_floor', False))
                             except Exception:
                                 current[0].close(report_idle=False)
                                 raise

@@ -41,6 +41,23 @@ _POSE_QOS = QoSProfile(reliability=ReliabilityPolicy.BEST_EFFORT, depth=POSE_QUE
 log = logging.getLogger(__name__)
 
 
+def searching_expired(segment, now):
+    """The native relocalization search for this segment has failed too long."""
+    since = segment.get('searching_since')
+    return since is not None and now - since >= _SEARCHING_ROTATE_S
+
+
+def unique_segment_id(base, existing):
+    """A restarted upstream segment may keep its id; a native segment may not."""
+    used = {segment['segment_id'] for segment in existing}
+    if base not in used:
+        return base
+    index = 2
+    while f'{base}_{index}' in used:
+        index += 1
+    return f'{base}_{index}'
+
+
 def discover_input_bindings(input_topics):
     """Resolve native publisher types, allowing one second for DDS discovery."""
     if (not isinstance(input_topics, list) or len(input_topics) not in (2, 3) or
@@ -85,6 +102,11 @@ from .pointcloud_normalization import decode_cloud, normalize_cloud
 _MAP_QOS = QoSProfile(reliability=ReliabilityPolicy.RELIABLE,
     history=HistoryPolicy.KEEP_LAST, depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL)
 _RGB_WAIT_MS = 20
+# A new odometry gauge (the upstream VO restarted) is relocalized in the open
+# native map. When that search keeps failing, holding the segment drops every
+# following frame (the native writer returns false and adds nothing), so after
+# this long the segment is finalized and the new gauge starts a new one.
+_SEARCHING_ROTATE_S = 5.
 _RGB_RESERVATION_SKEW_NS = 20_000_000
 # A measured observation can become a durable visual anchor. Keep its own
 # projection long enough for the measured Tianyi latency (~290 ms p95).
@@ -534,7 +556,9 @@ class RtabmapNode(Node):
         executable = process.validate_runtime()
         height_support = bool(executable and (Path(executable).parents[2] /
                               'share/rtabmap_slam/motus_temporal_ground_height_v1').is_file())
-        segment = dict(segment_id=restored['segment_id'] if restored else pose.segment_id or 'segment_'+str(index),
+        segment_id = (restored['segment_id'] if restored else
+                      unique_segment_id(pose.segment_id or 'segment_'+str(index), self._segments))
+        segment = dict(segment_id=segment_id,
             frame_id=restored['frame_id'] if restored else '', source_frame_id=pose.frame_id if pose else '',
             pose_reference=getattr(pose, 'pose_reference', None),
             process=process, gravity_height=height_support, snapshot=restored.get('snapshot') if restored else None,
@@ -997,6 +1021,15 @@ class RtabmapNode(Node):
                     segment = self._activate(item[2])
                 else:
                     segment = self._active
+                    if (item[2] is not None and
+                            searching_expired(segment, self._receipt_clock())):
+                        # Relocalization in this native map is not coming back.
+                        # Keep its nodes and start the rest of the run as a new
+                        # segment rather than discarding every following frame.
+                        log.warning('pointcloud_slam: native relocalization searching for %.0f s; '
+                                    'finalizing segment %s and starting a new one',
+                                    self._receipt_clock()-segment['searching_since'], segment['segment_id'])
+                        segment = self._activate(item[2])
                 if segment is None:
                     continue
                 if segment['process'].poll() is not None:
@@ -1220,6 +1253,10 @@ class RtabmapNode(Node):
                     segment['native_recovery'] = dict(state=states[int(recovery[0])],
                         relocalizations=int(recovery[1]), visual_inliers=int(recovery[2]))
                     segment['native_recovery_received'] = self._receipt_clock()
+                    if recovery[0] == 1:      # Searching
+                        segment.setdefault('searching_since', self._receipt_clock())
+                    else:
+                        segment.pop('searching_since', None)
                     if recovery[0] == 1 and segment.get('preview_pending'):
                         try:
                             if self._stamp(msg) >= segment['preview_key'][0]:

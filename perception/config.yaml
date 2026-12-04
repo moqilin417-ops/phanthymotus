@@ -278,6 +278,10 @@ plugins:
   # The following deployment settings are generic RTAB-Map/resource overrides.
   rgbd_odometry:
     enabled: true
+    # Flat-floor deployment: declare the external leg odometry planar and
+    # attach body gravity from the camera IMU, so the fusion takes heading from
+    # the legs instead of vision. MUST be false on slopes, stairs or multi-floor.
+    planar_floor: true
 
   # Bridge to a GeoFlow-SLAM container deployed separately. Nothing native is
   # built into this image: the card subscribes to that container's pose topic
@@ -291,6 +295,9 @@ plugins:
 
   pointcloud_slam:
     enabled: true
+    # Flat-floor deployment: RTAB-Map registration constrained to x, y and yaw
+    # (Reg/Force3DoF=true). MUST be false on ramps, stairs or multi-floor sites.
+    flat_floor: true
     # Empty preserves the pinned backend defaults. Allowed: RGBD/LinearUpdate
     # (meters), RGBD/AngularUpdate (radians), finite nonnegative values only.
     native_parameters: {}

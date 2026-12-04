@@ -20,6 +20,8 @@ _HISTORY_NS = 10_000_000_000
 _MAX_EVENTS = 512
 _MAX_INTERVAL_NS = 1_500_000_000
 _ATTITUDE_INTERVAL_NS = 250_000_000
+# A body attitude this tight (rad^2) is trusted as the heading reference over vision.
+_HEADING_HOLD_VARIANCE = .01
 _PLANAR_POSE = ('planar',)
 _MEASURED_PLANAR = ('measured_planar_chassis',)
 _MEASURED_SPATIAL = ('measured_spatial_body',)
@@ -99,9 +101,12 @@ def _move_footprint(pose, basis, change):
     return moved
 
 
-def _planar_visual_update(state, target, variance):
+def _planar_visual_update(state, target, variance, *, hold_heading=False):
     # Work in the predicted heading axes so the planar correction keeps its usual
     # forward/lateral bounds. The accepted visual pose supplies the other three DoF.
+    # hold_heading: the chassis heading comes from a measured body attitude (an
+    # IMU-backed planar report). Vision then corrects only the horizontal
+    # position; heading keeps its prediction and its prior uncertainty.
     plane = state.planar_basis
     heading, _ = _heading(plane.T @ state.transform[:3, :3])
     basis = plane @ _yaw_rotation(heading)
@@ -112,6 +117,8 @@ def _planar_visual_update(state, target, variance):
     prior_var = np.diag(prior_axes @ state.covariance @ prior_axes.T)
     visual_var = (visual_axes**2) @ variance
     gain = np.clip(prior_var / (prior_var + visual_var), 0., .8)
+    if hold_heading:
+        gain[2] = 0.
     correction = gain * residual
     applied = np.clip(correction, -.05, .05)
     transform = _move_footprint(target, basis, applied - residual)
@@ -771,8 +778,27 @@ class ExternalOdometry:
                        last_update='external' if interval_update else None,
                        motion_since_visual=state.motion_since_visual or bool(interval_update))
 
+    def _imu_heading(self, state):
+        """The latest chassis report states its heading from a measured body attitude.
+
+        True only for a planar chassis report whose capture-matched body gravity
+        (an IMU attitude) is within the existing 50 ms match window of its own
+        stamp and declares a tight bound. A loose or absent IMU leaves vision
+        correcting heading exactly as before.
+        """
+        if state.motion_model != _PLANAR_POSE:
+            return False
+        stamp = max((t for t in self.raw_motion if t <= state.stamp), default=None)
+        motion = self.raw_motion.get(stamp)
+        if motion is None or motion.reset or motion.body_gravity is None:
+            return False
+        frame, capture, _, bound = motion.body_gravity
+        return (frame == self.body_frame and abs(stamp - capture) <= 50_000_000
+                and bound <= _HEADING_HOLD_VARIANCE)
+
     def _correct(self, state, segment, observed, variance, motion_times):
         variance = _DEFAULT_VARIANCE if variance is None else variance
+        hold_heading = state.planar_basis is not None and self._imu_heading(state)
         visual = (state.stamp, segment, observed, variance)
         same_segment = state.visual is not None and state.visual[1] == segment
         alignment = state.alignments.get(segment)
@@ -802,6 +828,13 @@ class ExternalOdometry:
             # that evidence twice. Carry the fixed alignment uncertainty and
             # replace the previous native measurement's noise with the new one.
             delta = np.linalg.inv(state.visual[2]) @ observed
+            if hold_heading:
+                # Keep vision's displacement but not its turn: the chassis
+                # heading is measured by the body attitude, not by vision.
+                plane = state.planar_basis
+                local = plane.T @ delta[:3, :3] @ plane
+                delta = delta.copy()
+                delta[:3, :3] = plane @ _yaw_rotation(-_heading(local)[0]) @ local @ plane.T
             adjoint = _adjoint(np.linalg.inv(delta))
             carry_noise, carry_sensitivity = state.visual_carry
             carry_noise = adjoint @ carry_noise @ adjoint.T
@@ -812,7 +845,8 @@ class ExternalOdometry:
                            visual_carry=(carry_noise, carry_sensitivity))
         target = alignment @ observed
         if state.planar_basis is not None:
-            transform, noise, sensitivity, carry_noise = _planar_visual_update(state, target, variance)
+            transform, noise, sensitivity, carry_noise = _planar_visual_update(
+                state, target, variance, hold_heading=hold_heading)
         else:
             transform, noise, sensitivity, carry_noise = self._spatial_visual_update(
                 state, target, variance, same_segment)
@@ -820,9 +854,13 @@ class ExternalOdometry:
         training = visual
         previous = state.training[0]
         if learner.enabled and same_segment and state.stamp-previous >= 100_000_000:
-            intervals = [(velocity, dt, observed, fixed_attitude)
+            intervals = [(velocity, dt, observed, fixed_attitude or hold_heading)
                          for velocity, dt, observed, _, _, _, fixed_attitude
                          in self._intervals(motion_times, previous, state.stamp)]
+            # hold_heading: the chassis turn is measured by the body attitude.
+            # Marking it fixed keeps the learner from fitting a chassis yaw
+            # bias to vision's heading (which would re-import vision's turn
+            # into every following chassis step); translation is still learned.
             if intervals and abs(sum(x[1] for x in intervals)-(state.stamp-previous)/1e9) < 1e-6:
                 learner = learner.checkpoint()
                 delta = np.linalg.inv(state.training[2]) @ observed

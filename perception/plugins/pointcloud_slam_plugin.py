@@ -28,7 +28,9 @@ _DEFAULTS = {'max_gap_ms': 200, 'max_age_s': 2,
              'max_pending': 10, 'max_cloud_points': 1000000,
              'voxel_size_m': .08, 'max_working_nodes': 3000, 'max_update_ms': 3000,
              'max_disk_bytes': 2147483648, 'reserve_bytes': 1073741824,
-             'preview_interval_s': 1, 'preview_max_points': DEFAULT_PREVIEW_POINTS, 'native_parameters': {}}
+             'preview_interval_s': 1, 'preview_max_points': DEFAULT_PREVIEW_POINTS, 'native_parameters': {},
+             # Flat-floor deployment: constrain RTAB-Map registration to x, y, yaw.
+             'flat_floor': False}
 _RETIRED = {'robot', 'input_policy', 'clock_relation_verified', 'extrinsic_calibrated',
             'preview_enabled', 'preview_backend', 'preview_geometry', 'preview_relocalization',
             'preview_odom_sigmas', 'archive_name', 'restore_archive',
@@ -195,6 +197,7 @@ class PointCloudSlamPlugin:
                 'backend_progress': progress.get('state', 'idle'),
                 'admitted_frames': health.get('admitted_frames', 0),
                 'native_updates': health.get('native_updates', 0),
+                'flat_floor': bool(self._settings().get('flat_floor')),
                 'connected_nodes': connected_nodes,
                 'reason': health.get('stop_reason') or health.get('last_error') or save.get('message'),
                 'relocalization': {
@@ -544,6 +547,9 @@ class PointCloudSlamPlugin:
             return self._open_mapping(args, resume=resume, handoff=handoff)
 
     def _open_mapping(self, args, *, resume, handoff):
+        log.info('pointcloud_slam flat_floor=%s (Reg/Force3DoF=%s)',
+                 bool(self._settings().get('flat_floor')),
+                 'true' if self._settings().get('flat_floor') else 'native default')
         from .pointcloud_slam_library import map_entries, validate_map_name
         bound = args.get('map_id') if resume else None
         if resume and not bound:

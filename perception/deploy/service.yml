@@ -41,3 +41,27 @@ perception:
   # The cost is that a container stopped by hand also returns after a reboot;
   # here that is the lesser surprise.
   restart: always
+
+  # True-colour mapping page for a headless robot. The canvas monitor shows the
+  # card's uncoloured preview; this serves the coloured graph to any browser on
+  # the robot's network (http://<robot-ip>:8099). Same image, no extra build.
+  mapping-view:
+    image: __IMAGE__
+    container_name: embodied-mapping-view
+    runtime: nvidia
+    network_mode: host
+    ipc: host
+    pid: host
+    volumes:
+      - /opt/phanthy-motus/dds-local.xml:/opt/phanthy-motus/dds-local.xml:ro
+    environment:
+      - ROS_DOMAIN_ID=42
+      - RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+      - FASTRTPS_DEFAULT_PROFILES_FILE=/opt/phanthy-motus/dds-local.xml
+    command: ["python3", "/work/tools/mapping_web.py", "--port", "8099"]
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped

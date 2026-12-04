@@ -93,6 +93,11 @@ def mapping_parameters(database_path, namespace, settings):
             parameters.update({'RGBD/NeighborLinkRefining': 'false',
                                'RGBD/ProximityBySpace': 'false'})
     parameters.update(native_overrides(settings.get('native_parameters', {})))
+    if settings.get('flat_floor'):
+        # Deployment switch for a flat floor. Reg/Force3DoF pins z, roll and
+        # pitch to zero so vertical drift cannot accumulate; it is wrong on
+        # ramps, stairs and multi-floor sites.
+        parameters['Reg/Force3DoF'] = 'true'
     return parameters
 
 

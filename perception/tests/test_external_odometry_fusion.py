@@ -1002,3 +1002,93 @@ def test_short_gravity_gap_transports_body_rotation_only_within_one_reference(bo
     assert 'body_gravity_stamp_ns' not in out['vendor']['external_fusion']
     covariance = np.array(out['pose']['covariance']).reshape(6, 6)
     assert np.linalg.eigvalsh(covariance).min() >= -1.e-9
+
+
+def _yaw(matrix):
+    return np.arctan2(matrix[1, 0], matrix[0, 0])
+
+
+def _planar_walk(*, gravity_bound):
+    """Chassis drives straight along +x without turning; vision reports a turn.
+
+    gravity_bound None sends no body_gravity at all.
+    """
+    engine = ExternalOdometry(body_frame='body')
+    headings, positions = [], []
+    for idx in range(8):
+        t = idx / 10
+        p = packet(t, x=t)
+        p['motion_model'] = 'planar'
+        if gravity_bound is not None:
+            p['vendor'] = dict(body_gravity=dict(frame_id='body', stamp_ns=p['stamp_ns'],
+                                                 up=[0., 0., 1.], variance_bound_rad2=gravity_bound))
+        engine.motion(*decode_motion(p, 1))
+        if idx == 0:
+            continue
+        visual = pose_at(t)
+        yaw = .05 * idx                       # vision claims a slow left turn
+        visual[:2, :2] = [[np.cos(yaw), -np.sin(yaw)], [np.sin(yaw), np.cos(yaw)]]
+        visual[1, 3] = .02 * idx              # and a small lateral offset
+        engine.vision(p['stamp_ns'], 'native', visual)
+        engine.output()
+        headings.append(_yaw(engine.current.transform))
+        positions.append(engine.current.transform[:3, 3].copy())
+    return np.array(headings), np.array(positions)
+
+
+def test_imu_backed_planar_heading_is_not_turned_by_vision():
+    headings, positions = _planar_walk(gravity_bound=1e-4)
+    # The measured chassis heading stays: vision cannot rotate it.
+    assert np.abs(headings).max() < 1e-9
+    # Vision still corrects the horizontal position.
+    assert positions[-1][1] > 1e-3
+
+
+def test_without_body_gravity_vision_still_corrects_heading():
+    # Regression guard: no IMU attitude, so behaviour is as before the change.
+    headings, _ = _planar_walk(gravity_bound=None)
+    assert headings[-1] > .01
+
+
+def test_loose_body_gravity_does_not_take_heading_authority():
+    headings, _ = _planar_walk(gravity_bound=.9)
+    assert headings[-1] > .01
+
+
+def test_imu_backed_visual_only_interval_keeps_displacement_not_turn():
+    engine = ExternalOdometry(body_frame='body')
+    first = packet(0, x=0.)
+    first['motion_model'] = 'planar'
+    first['vendor'] = dict(body_gravity=dict(frame_id='body', stamp_ns=first['stamp_ns'],
+                                             up=[0., 0., 1.], variance_bound_rad2=1e-4))
+    engine.motion(*decode_motion(first, 1))
+    engine.vision(first['stamp_ns'], 'native', pose_at(0.))
+    engine.vision(first['stamp_ns'] + NS // 10, 'native', pose_at(0.))
+    start = engine.current.transform.copy()
+    # Two native results with no chassis report in between: vision alone moves.
+    turned = pose_at(.3)
+    turned[:2, :2] = [[np.cos(.4), -np.sin(.4)], [np.sin(.4), np.cos(.4)]]
+    engine.vision(first['stamp_ns'] + 2 * NS // 10, 'native', turned)
+    engine.output()
+    moved = engine.current.transform
+    assert abs(_yaw(moved) - _yaw(start)) < 1e-9
+    assert np.linalg.norm(moved[:2, 3] - start[:2, 3]) == pytest.approx(.3, abs=1e-6)
+
+
+def test_imu_backed_heading_still_learns_chassis_translation_scale():
+    """Holding heading must not switch off learning the chassis distance scale."""
+    engine = ExternalOdometry(body_frame='body')
+    for idx in range(40):
+        t = idx / 10
+        p = packet(t, x=.8 * t)               # chassis under-reports distance by 20 %
+        p['motion_model'] = 'planar'
+        p['vendor'] = dict(body_gravity=dict(frame_id='body', stamp_ns=p['stamp_ns'],
+                                             up=[0., 0., 1.], variance_bound_rad2=1e-4))
+        engine.motion(*decode_motion(p, 1))
+        if idx:
+            engine.vision(p['stamp_ns'], 'native', pose_at(t))
+            engine.output()
+    learner = engine.current.learner
+    assert learner.enabled
+    # Forward scale parameter (log scale on body x) moved toward 1/0.8.
+    assert learner.parameters[0] > .05

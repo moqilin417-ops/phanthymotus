@@ -1,0 +1,57 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Cell Size: 1
+      Plane Cell Count: 40
+      Reference Frame: <Fixed Frame>
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Saved map (coloured by height)
+      Enabled: true
+      Color Transformer: RGB8
+      Style: Points
+      Size (Pixels): 2
+      Decay Time: 0
+      Topic:
+        Value: /sim_view/saved_map
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+        Depth: 1
+    - Class: rviz_default_plugins/Path
+      Name: Optimized node graph
+      Enabled: true
+      Color: 255; 255; 255
+      Line Style: Billboards
+      Line Width: 0.04
+      Pose Style: Axes
+      Pose Axes Length: 0.15
+      Pose Axes Radius: 0.02
+      Topic:
+        Value: /sim_view/saved_graph
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+        Depth: 1
+  Global Options:
+    Fixed Frame: sim_map
+    Background Color: 32; 32; 32
+    Frame Rate: 30
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 30
+      Pitch: 1.2
+      Yaw: 0.8
+      Focal Point:
+        X: 0
+        Y: 0
+        Z: 0
+Window Geometry:
+  Width: 1400
+  Height: 900

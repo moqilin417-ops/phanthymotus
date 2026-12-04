@@ -206,6 +206,34 @@ class ImuAttitude:
             self.fault(error)
             raise ValueError(str(error)) from error
 
+    def attitude_for(self, stamp_ns, now_ns, *, max_age_ns=MAX_IMU_GAP_NS):
+        """An attitude usable at `stamp_ns`, and the measurement it actually came from.
+
+        Returns (source_stamp_ns, quaternion, held). A measured bracket is
+        interpolated (held=False, source is the requested stamp). Without one,
+        the latest measured attitude at or before the stamp is held for at most
+        `max_age_ns` (held=True, source is that sample's own stamp) so a
+        consumer that checks capture-matching can see the real age. Never
+        extrapolates past the last measured capture.
+        """
+        import bisect
+        if self.state != 'active' or not self.orientation_history or type(stamp_ns) is not int:
+            return None
+        history = self.orientation_history
+        stamps = [entry[0] for entry in history]
+        index = bisect.bisect_left(stamps, stamp_ns)
+        if index < len(stamps) and stamps[index] == stamp_ns:
+            return stamp_ns, history[index][1].tolist(), False
+        if index < len(stamps):
+            quaternion = interpolate_orientation(history, stamp_ns)
+            return (stamp_ns, quaternion, False) if quaternion is not None else None
+        if index == 0:
+            return None
+        source_stamp, quaternion = history[-1]
+        if stamp_ns - source_stamp > max_age_ns:
+            return None
+        return source_stamp, quaternion.tolist(), True
+
     def covers(self, image_stamp_ns, now_ns):
         return self.orientation_at(image_stamp_ns, now_ns, calibrated=True) is not None
 

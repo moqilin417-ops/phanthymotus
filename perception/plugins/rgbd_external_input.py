@@ -24,6 +24,50 @@ _FUTURE_TOLERANCE_NS = 50_000_000
 _OUTPUT_TIMEOUT_S = 1.5
 _OUTPUT_TIMEOUT_NS = int(_OUTPUT_TIMEOUT_S * 1_000_000_000)
 _MAX_PENDING_EVENTS = 64
+# Measured Bumi camera-IMU vs leg-odometry up-vector residual: p95 0.31 deg,
+# so one sigma of the interpolated up direction is far below this bound.
+# The fusion accepts a gravity hint only up to _HEADING_HOLD_VARIANCE.
+PLANAR_GRAVITY_BOUND_RAD2 = 1e-4
+# A held sample can be up to one IMU period old; at 15 Hz and a brisk 60 deg/s
+# turn that is under 4 deg, still inside the fusion's _HEADING_HOLD_VARIANCE.
+HELD_GRAVITY_BOUND_RAD2 = 5e-3
+
+
+def planar_gravity(packet, quaternion, *, bound=PLANAR_GRAVITY_BOUND_RAD2, stamp_ns=None):
+    """A planar floor declaration plus the body-frame up from a capture-matched attitude.
+
+    Only fills what the producer left out: an explicit motion_model or
+    body_gravity always wins, and an absent attitude leaves the packet
+    untouched. The up vector is R(q)^T [0,0,1] in the leg odometry's own child
+    frame. `stamp_ns` is the measurement the attitude actually came from; the
+    fusion checks it against the motion sample, so a held attitude keeps its
+    own (older) stamp and its wider bound.
+    """
+    if not isinstance(packet, dict) or quaternion is None:
+        return packet
+    pose = packet.get('pose')
+    if not isinstance(pose, dict) or type(packet.get('stamp_ms')) is not int:
+        return packet
+    x, y, z, w = (float(v) for v in quaternion)
+    n = (x*x + y*y + z*z + w*w) ** .5
+    if not np.isfinite(n) or n <= 0:
+        return packet
+    x, y, z, w = x/n, y/n, z/n, w/n
+    up = [2*(x*z - y*w), 2*(y*z + x*w), 1 - 2*(x*x + y*y)]
+    result = dict(packet)
+    result.setdefault('motion_model', 'planar')
+    vendor = dict(result.get('vendor') or {})
+    if 'body_gravity' not in vendor:
+        offset = packet.get('time_offset_ns', 0)
+        if type(offset) is not int:
+            offset = 0
+        source = stamp_ns if type(stamp_ns) is int else packet['stamp_ms'] * 1_000_000 + offset
+        vendor['body_gravity'] = dict(
+            frame_id=pose.get('child_frame_id', ''),
+            stamp_ns=int(source),
+            up=up, variance_bound_rad2=float(bound))
+        result['vendor'] = vendor
+    return result
 
 
 @dataclass
@@ -35,13 +79,15 @@ class _NativeVisual:
 
 
 class ExternalOdometryInput:
-    def __init__(self, topic, calibration, *, learning=True):
+    def __init__(self, topic, calibration, *, learning=True, imu=None, planar_floor=False):
         from rclpy.executors import SingleThreadedExecutor
         from rclpy.node import Node
         from rclpy.qos import qos_profile_sensor_data
         from std_msgs.msg import String
 
         self.topic = topic
+        self.imu = imu
+        self.planar_floor = bool(planar_floor)
         mount = calibration.get('body_mount')
         self.camera = calibration['frame_id']
         self.body = (mount or {}).get('parent_frame', 'body')
@@ -194,6 +240,16 @@ class ExternalOdometryInput:
         try:
             packet = json.loads(msg.data)
             if isinstance(packet, dict) and packet.get('schema') == 'motus.odom/1':
+                if self.planar_floor and self.imu is not None and type(packet.get('stamp_ms')) is int:
+                    found = self.imu.attitude_for(packet['stamp_ms'] * 1_000_000, now)
+                    if found is not None:
+                        _, attitude, held = found
+                        # Stamped at the motion sample it describes: a held
+                        # sample is at most one IMU period old, and the wider
+                        # bound tells the fusion how much that can turn.
+                        packet = planar_gravity(packet, attitude,
+                                                bound=(HELD_GRAVITY_BOUND_RAD2 if held
+                                                       else PLANAR_GRAVITY_BOUND_RAD2))
                 stamp, motion = decode_motion(packet, now)
                 if self._motion_time_valid(source, stamp, now, at_receipt=True):
                     self._offer(('motion', source, stamp, motion))

@@ -866,6 +866,8 @@ print('[build] zxing-cpp:', version('zxing-cpp'), 'ok,', \
       || echo "[build] zxing-cpp: NOT INSTALLED — the barcode card will report decoder_unavailable"
 
 COPY perception/tools/rtabmap_pointcloud_smoke.py /work/tools/rtabmap_pointcloud_smoke.py
+# Browser mapping viewer (true-colour, headless robot). Runs as its own service.
+COPY perception/tools/mapping_web.py /work/tools/mapping_web.py
 
 EXPOSE 15720
 EXPOSE 15721

@@ -455,3 +455,42 @@ def test_nonrigid_camera_extrinsic_cannot_supply_orientation(rotation):
     with pytest.raises(ValueError, match='rotation'):
         attitude.observe(packet(camera_from_gyro=np.asarray(rotation).tolist()), 1_000_000_000)
     assert attitude.orientation_at(1_000_000_000, 1_000_000_000) is None
+
+
+def _attitude_with_history():
+    from collections import deque
+    import numpy as np
+    from plugins.rgbd_imu import ImuAttitude
+    observer = ImuAttitude('camera_optical', 'clock')
+    observer.state = 'active'
+    observer.orientation_history = deque([
+        (1_000_000_000, np.array([0., 0., 0., 1.])),
+        (1_100_000_000, np.array([0., 0., 0., 1.])),
+    ])
+    return observer
+
+
+def test_attitude_for_interpolates_a_measured_bracket():
+    observer = _attitude_with_history()
+    stamp, quaternion, held = observer.attitude_for(1_050_000_000, 2_000_000_000)
+    assert stamp == 1_050_000_000 and held is False
+    assert quaternion is not None
+
+
+def test_attitude_for_holds_the_latest_sample_within_the_gap():
+    observer = _attitude_with_history()
+    found = observer.attitude_for(1_150_000_000, 2_000_000_000, max_age_ns=100_000_000)
+    assert found is not None
+    stamp, _, held = found
+    assert held is True and stamp == 1_100_000_000
+
+
+def test_attitude_for_refuses_a_sample_older_than_the_gap():
+    observer = _attitude_with_history()
+    assert observer.attitude_for(1_250_000_000, 2_000_000_000, max_age_ns=100_000_000) is None
+
+
+def test_attitude_for_requires_an_active_estimate():
+    observer = _attitude_with_history()
+    observer.state = 'lost'
+    assert observer.attitude_for(1_150_000_000, 2_000_000_000) is None

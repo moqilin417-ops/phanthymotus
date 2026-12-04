@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import sys
+from collections import deque
 from html import escape
 from pathlib import Path
 
@@ -33,13 +34,16 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from plugins.geoflow_slam_contract import sample as bridge_sample  # noqa: E402
-from plugins.rgbd_fusion import SIGMA_LIMIT_M, ShortTermFusion  # noqa: E402
+from plugins.rgbd_fusion import (SIGMA_LIMIT_M, ShortTermFusion,  # noqa: E402
+                                 observation_covariance, pose_values)
 from tools.geoflow_card_replay import decode_odometry, decode_string, discover, read_topic  # noqa: E402
 
 IMU_TOPIC = '/ubuntu/state/imu_calibrated'
 VISUAL_TOPIC = '/rgbd_11cc3096ddd3/visual'
 FRAME = 'camera_optical'
 SEGMENT = 'offline_vo'
+# CaptureObservations.IMU_JOIN_GRACE_NS; mirrored so this tool needs no ROS.
+IMU_JOIN_GRACE_NS = 150_000_000
 
 # observation_quality() with the image heuristics already satisfied: no images
 # are decoded here, and inventing a quality score would be worse than stating
@@ -91,19 +95,57 @@ def fused_branch(imu, visual, K):
     # filter records a visual reference; geometry assistance is disabled.
     color = np.zeros((4, 4, 3), np.uint8)
     depth = np.zeros((4, 4), np.uint16)
+    # Like CaptureObservations, a frame is handed over only once an IMU sample
+    # at or after its stamp has arrived (or the join grace has passed): the
+    # ESKF needs the IMU to bracket every visual stamp. Feeding frames in pure
+    # stamp order would leave every frame one IMU sample short.
+    pending = deque()
+    # The runtime feeds the measured native result cadence to the fusion
+    # (median of the last 32 intervals, after 5); without it the frame
+    # silence bound falls back to 500 ms and a normal 3 Hz gap resets evidence.
+    intervals, previous = deque(maxlen=32), None
+
+    def release(frame_stamp, row, now_ns):
+        visual, reason = _runtime_visual(pose_sample(row))
+        samples.append(fusion.observe_frame(
+            frame_stamp, color, depth, visual, now_ns, reason=reason,
+            image_quality=_USABLE))
+
     for stamp, kind, row in events:
         try:
             if kind == 0:
                 fusion.observe_imu(row, stamp+1_000_000)
             else:
-                samples.append(fusion.observe_frame(
-                    stamp, color, depth, pose_sample(row), stamp+1_000_000,
-                    image_quality=_USABLE))
+                pending.append((stamp, row))
+                if previous is not None and stamp > previous:
+                    intervals.append(stamp-previous)
+                    if len(intervals) >= 5:
+                        fusion.result_period_ns = int(np.median(intervals))
+                previous = stamp
+            while pending and (kind == 0 and stamp >= pending[0][0] or
+                               stamp-pending[0][0] > IMU_JOIN_GRACE_NS):
+                frame_stamp, frame_row = pending.popleft()
+                release(frame_stamp, frame_row, max(stamp, frame_stamp)+1_000_000)
         except (ValueError, TypeError, KeyError, np.linalg.LinAlgError) as error:
             faults.append(dict(stamp_ns=stamp, kind=kind, error=str(error)[:120]))
             if len(faults) > 20:
                 break
+    for frame_stamp, frame_row in pending:
+        try:
+            release(frame_stamp, frame_row, frame_stamp+IMU_JOIN_GRACE_NS)
+        except (ValueError, TypeError, KeyError, np.linalg.LinAlgError) as error:
+            faults.append(dict(stamp_ns=frame_stamp, kind=1, error=str(error)[:120]))
     return samples, fusion, faults
+
+
+def _runtime_visual(pose):
+    """The runtime's `_visual`: an unusable native pose is no observation."""
+    try:
+        pose_values(pose)
+        observation_covariance(pose)
+    except (ValueError, TypeError, AttributeError, np.linalg.LinAlgError):
+        return None, 'invalid visual pose or covariance'
+    return pose, None
 
 
 def bridge_branch(visual):

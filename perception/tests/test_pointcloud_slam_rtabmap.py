@@ -191,6 +191,17 @@ def test_native_defaults_preserved_and_whitelist_rejects_unknown(tmp_path):
     with pytest.raises(ValueError):mapping_parameters(tmp_path/'map.db','/scope',dict(settings,native_parameters={'Optimizer/Strategy':2}))
 
 
+def test_flat_floor_deployment_constrains_registration_to_three_dof(tmp_path):
+    from plugins.pointcloud_slam_rtabmap import mapping_parameters
+    settings = dict(max_pending=2, voxel_size_m=.08, max_working_nodes=300, max_update_ms=100)
+    assert 'Reg/Force3DoF' not in mapping_parameters(tmp_path/'map.db', '/scope', settings)
+    flat = mapping_parameters(tmp_path/'map.db', '/scope', dict(settings, flat_floor=True))
+    assert flat['Reg/Force3DoF'] == 'true'
+    # Everything else is unchanged: this switch adds one parameter, nothing else.
+    assert {k: v for k, v in flat.items() if k != 'Reg/Force3DoF'} == \
+        mapping_parameters(tmp_path/'map.db', '/scope', settings)
+
+
 def test_mapping_child_receives_own_buffered_dds_profile(monkeypatch, tmp_path):
     import os
     from pathlib import Path

@@ -1,0 +1,102 @@
+Panels:
+  - Class: rviz_common/Displays
+    Name: Displays
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/Grid
+      Name: Grid
+      Enabled: true
+      Cell Size: 0.5
+      Plane Cell Count: 20
+      Reference Frame: <Fixed Frame>
+    - Class: rviz_default_plugins/Axes
+      Name: Origin
+      Enabled: true
+      Length: 0.3
+      Radius: 0.02
+      Reference Frame: <Fixed Frame>
+    - Class: rviz_default_plugins/Path
+      Name: Card state/odom
+      Enabled: true
+      Color: 255; 170; 0
+      Line Style: Billboards
+      Line Width: 0.02
+      Topic:
+        Value: /sim_view/card_path
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+        Depth: 5
+    - Class: rviz_default_plugins/Path
+      Name: Native RTAB-Map visual
+      Enabled: true
+      Color: 0; 170; 255
+      Line Style: Billboards
+      Line Width: 0.01
+      Topic:
+        Value: /sim_view/native_path
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+        Depth: 5
+    - Class: rviz_default_plugins/Pose
+      Name: Card camera pose
+      Enabled: true
+      Shape: Axes
+      Axes Length: 0.2
+      Axes Radius: 0.015
+      Topic:
+        Value: /sim_view/card_pose
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+        Depth: 5
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Dense map (depth at card poses)
+      Enabled: true
+      Color Transformer: RGB8
+      Style: Points
+      Size (Pixels): 2
+      Decay Time: 0
+      Topic:
+        Value: /sim_view/dense_map
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+        Depth: 1
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Native F2M local map
+      Enabled: true
+      Color Transformer: RGB8
+      Style: Points
+      Size (Pixels): 4
+      Decay Time: 0
+      Topic:
+        Value: /sim_view/native_local_map
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+        Depth: 1
+    - Class: rviz_default_plugins/Image
+      Name: Color camera
+      Enabled: true
+      Topic:
+        Value: /sim_view/color
+        Reliability Policy: Best Effort
+        Durability Policy: Volatile
+        Depth: 5
+  Global Options:
+    Fixed Frame: sim_odom
+    Background Color: 48; 48; 48
+    Frame Rate: 30
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+  Views:
+    Current:
+      Class: rviz_default_plugins/Orbit
+      Distance: 3
+      Pitch: 0.6
+      Yaw: 0.8
+      Focal Point:
+        X: 0
+        Y: 0
+        Z: 0
+Window Geometry:
+  Width: 1400
+  Height: 900
